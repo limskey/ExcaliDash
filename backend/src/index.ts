@@ -16,7 +16,7 @@ import {
   sanitizeDrawingData,
   validateImportedDrawing,
   sanitizeText,
-  sanitizeSvg,
+  sanitizePreview,
   elementSchema,
   appStateSchema,
 } from "./security";
@@ -29,8 +29,10 @@ import { registerDashboardRoutes } from "./routes/dashboard";
 import { registerImportExportRoutes } from "./routes/importExport";
 import { prisma } from "./db/prisma";
 import { createDrawingsCacheStore } from "./server/drawingsCache";
+import { createCollabSessionManager } from "./server/collabSession";
 import { registerCsrfProtection } from "./server/csrf";
 import { registerSocketHandlers } from "./server/socket";
+import { getClientIp } from "./utils/clientIp";
 
 const backendRoot = path.resolve(__dirname, "../");
 console.log("Resolved DATABASE_URL:", process.env.DATABASE_URL);
@@ -59,6 +61,7 @@ const normalizeOrigins = (rawOrigins?: string | null): string[] => {
 
 const allowedOrigins = normalizeOrigins(config.frontendUrl);
 console.log("Allowed origins:", allowedOrigins);
+console.log("API base path:", config.apiBasePath);
 
 const isDev = (process.env.NODE_ENV || "development") !== "production";
 const isLocalDevOrigin = (origin: string): boolean => {
@@ -132,6 +135,10 @@ if (trustProxyValue === true) {
 
 const httpServer = createServer(app);
 const io = new Server(httpServer, {
+  path:
+    config.apiBasePath === "/"
+      ? "/socket.io"
+      : `${config.apiBasePath}/socket.io`,
   cors: {
     origin: (origin, cb) => cb(null, isAllowedOrigin(origin ?? undefined)),
     credentials: true,
@@ -167,6 +174,7 @@ const {
   cacheDrawingsResponse,
   invalidateDrawingsCache,
 } = createDrawingsCacheStore(DRAWINGS_CACHE_TTL_MS);
+const collabSessionManager = createCollabSessionManager({ prisma });
 
 const getUserTrashCollectionId = (userId: string): string => `trash:${userId}`;
 
@@ -276,7 +284,7 @@ app.use(
   cors({
     origin: (origin, cb) => cb(null, isAllowedOrigin(origin ?? undefined)),
     credentials: true,
-    allowedHeaders: ["Content-Type", "Authorization", "x-csrf-token", "x-imported-file"],
+    allowedHeaders: ["Content-Type", "Authorization", "x-csrf-token", "x-imported-file", "x-share-token"],
     exposedHeaders: ["x-csrf-token", "x-request-id"],
   })
 );
@@ -325,19 +333,23 @@ const generalRateLimiter = rateLimit({
   validate: {
     trustProxy: false,
   },
+  keyGenerator: (req) => getClientIp(req),
 });
 
 app.use(generalRateLimiter);
 
+const apiApp = express();
+app.use(config.apiBasePath, apiApp);
+
 registerCsrfProtection({
-  app,
+  app: apiApp,
   isAllowedOrigin,
   maxRequestsPerWindow: config.csrfMaxRequests,
   enableDebugLogging: process.env.DEBUG_CSRF === "true",
 });
 
 // Authentication routes (no CSRF required, uses JWT)
-app.use("/auth", authRouter);
+apiApp.use("/auth", authRouter);
 
 // Files field can contain arbitrary file metadata, so we use unknown and validate structure
 const filesFieldSchema = z
@@ -420,7 +432,7 @@ export const sanitizeDrawingUpdateData = (
       Object.assign(data, sanitizedData);
     } else if (hasPreviewField && typeof data.preview === "string") {
       // Preview-only updates must not inject default scene fields.
-      data.preview = sanitizeSvg(data.preview);
+      data.preview = sanitizePreview(data.preview);
       Object.assign(data, { ...data, preview: data.preview });
     } else if (hasPreviewField && data.preview === null) {
       // Explicitly allow clearing preview without touching scene data.
@@ -554,16 +566,18 @@ registerSocketHandlers({
   prisma,
   authModeService,
   jwtSecret: config.jwtSecret,
+  collabSessionManager,
 });
 
-app.get("/health", (req, res) => {
+apiApp.get("/health", (req, res) => {
   res.status(200).json({ status: "ok" });
 });
 
 // Health check endpoint doesn't require auth
 
-registerDashboardRoutes(app, {
+registerDashboardRoutes(apiApp, {
   prisma,
+  authModeService,
   requireAuth,
   asyncHandler,
   parseJsonField,
@@ -578,13 +592,14 @@ registerDashboardRoutes(app, {
   buildDrawingsCacheKey,
   getCachedDrawingsBody,
   cacheDrawingsResponse,
+  collabSessionManager,
   MAX_PAGE_SIZE,
   config,
   logAuditEvent,
 });
 
 registerImportExportRoutes({
-  app,
+  app: apiApp,
   prisma,
   requireAuth,
   asyncHandler,
@@ -622,5 +637,8 @@ if (isMain) {
     console.log(`Server running on port ${PORT}`);
     console.log(`Environment: ${config.nodeEnv}`);
     console.log(`Frontend URL: ${config.frontendUrl}`);
+    console.log(
+      `API endpoints: ${config.apiBasePath === "/" ? "/" : `${config.apiBasePath}/`}*`
+    );
   });
 }

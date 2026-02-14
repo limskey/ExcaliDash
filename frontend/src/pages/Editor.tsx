@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { ArrowLeft, Download, Loader2, ChevronUp, ChevronDown } from 'lucide-react';
+import { ArrowLeft, Download, Loader2, ChevronUp, ChevronDown, Share2, Copy, RotateCcw } from 'lucide-react';
 import clsx from 'clsx';
 import { Excalidraw, exportToSvg } from '@excalidraw/excalidraw';
 import debounce from 'lodash/debounce';
@@ -12,8 +12,10 @@ import { useAuth } from '../context/AuthContext';
 import { reconcileElements } from '../utils/sync';
 import { exportFromEditor } from '../utils/exportUtils';
 import * as api from '../api';
+import type { ShareLinkRole } from '../api';
 import { useTheme } from '../context/ThemeContext';
 import {
+  buildElementSyncFingerprint,
   UIOptions,
   getFilesDelta,
   hasRenderableElements,
@@ -25,17 +27,31 @@ import {
 import type { ElementVersionInfo } from './editor/shared';
 import { useEditorChrome } from './editor/useEditorChrome';
 import { useEditorIdentity } from './editor/useEditorIdentity';
+import type { DrawingAccessRole } from '../types';
 
 interface Peer extends UserIdentity {
   isActive: boolean;
 }
 
-class DrawingSaveConflictError extends Error {
-  constructor(message = "Drawing version conflict") {
-    super(message);
-    this.name = "DrawingSaveConflictError";
-  }
-}
+type Pointer = { x: number; y: number };
+
+type RemoteCursorState = {
+  id: string;
+  username: string;
+  color: string;
+  button: string;
+  selectedElementIds: Record<string, boolean>;
+  pointer: Pointer;
+  startPointer: Pointer;
+  targetPointer: Pointer;
+  targetAt: number;
+};
+
+const CURSOR_FAST_EMIT_MS = 100;
+const CURSOR_SLOW_EMIT_MS = 220;
+const CURSOR_TINY_MOVE_PX = 2;
+const CURSOR_INTERPOLATION_MS = 120;
+const PREVIEW_IDLE_DEBOUNCE_MS = 25_000;
 
 export const Editor: React.FC = () => {
   const { id } = useParams<{ id: string }>();
@@ -49,6 +65,11 @@ export const Editor: React.FC = () => {
   const [isSceneLoading, setIsSceneLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isSavingOnLeave, setIsSavingOnLeave] = useState(false);
+  const [accessRole, setAccessRole] = useState<DrawingAccessRole>('owner');
+  const [showShareModal, setShowShareModal] = useState(false);
+  const [shareLinks, setShareLinks] = useState<{ viewer: string; editor: string } | null>(null);
+  const [isLoadingShareLinks, setIsLoadingShareLinks] = useState(false);
+  const [rotatingRole, setRotatingRole] = useState<ShareLinkRole | null>(null);
   const [autoHideEnabled, setAutoHideEnabled] = useState(true);
   const { isHeaderVisible, setIsHeaderVisible } = useEditorChrome({
     drawingName,
@@ -56,30 +77,112 @@ export const Editor: React.FC = () => {
     isRenaming,
   });
   const me: UserIdentity = useEditorIdentity(user);
+  const canEditScene = accessRole !== 'viewer';
+  const isOwner = accessRole === 'owner';
+  const sharingAvailable = isOwner && Boolean(user);
+  const toShareUrl = useCallback((drawingId: string, token: string) => {
+    return `${window.location.origin}/editor/${drawingId}#share=${token}`;
+  }, []);
 
   const [peers, setPeers] = useState<Peer[]>([]);
   const [isReady, setIsReady] = useState(false);
   const socketRef = useRef<Socket | null>(null);
   const lastCursorEmit = useRef<number>(0);
+  const lastPointerButtonRef = useRef<string>("up");
+  const lastPointerSelectionSigRef = useRef<string>("{}");
+  const lastPointerRef = useRef<Pointer | null>(null);
+  const lastEmittedPointerRef = useRef<Pointer | null>(null);
   const elementVersionMap = useRef<Map<string, ElementVersionInfo>>(new Map());
   const isBootstrappingScene = useRef(true);
   const hasHydratedInitialScene = useRef(false);
   const isUnmounting = useRef(false);
   const isSyncing = useRef(false);
-  const cursorBuffer = useRef<Map<string, any>>(new Map());
+  const remoteCursorStatesRef = useRef<Map<string, RemoteCursorState>>(new Map());
+  const cursorRenderDirtyRef = useRef(false);
   const animationFrameId = useRef<number>(0);
   const latestElementsRef = useRef<readonly any[]>([]);
   const initialSceneElementsRef = useRef<readonly any[]>([]);
   const latestFilesRef = useRef<any>(null);
   const lastSyncedFilesRef = useRef<Record<string, any>>({});
   const latestAppStateRef = useRef<any>(null);
-  const debouncedSaveRef = useRef<((drawingId: string, elements: readonly any[], appState: any, files?: Record<string, any>) => void) | null>(null);
-  const currentDrawingVersionRef = useRef<number | null>(null);
   const lastPersistedElementsRef = useRef<readonly any[]>([]);
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const patchedAddFilesApisRef = useRef<WeakSet<object>>(new WeakSet());
   const suspiciousBlankLoadRef = useRef(false);
   const hasSceneChangesSinceLoadRef = useRef(false);
+  const touchedElementIdsRef = useRef<Set<string>>(new Set());
+  const pointerDownRef = useRef(false);
+  const finalSyncTimeoutRef = useRef<number | null>(null);
+  const serverSceneSeqRef = useRef(0);
+  const lastSavedPreviewRef = useRef<string | null>(null);
+  const previewDirtyRef = useRef(false);
+  const queuePreviewSaveRef = useRef<((params: {
+    drawingId: string;
+    elements: readonly any[];
+    appState: any;
+    files: Record<string, any>;
+    immediate?: boolean;
+  }) => void) | null>(null);
+  const MAX_PREVIEW_PAYLOAD_BYTES = 200_000;
+  const PREVIEW_WEBP_WIDTH = 480;
+  const PREVIEW_WEBP_QUALITY = 0.72;
+
+  const emitSceneOp = useCallback(
+    (ops: any[]) => {
+      if (!canEditScene) return false;
+      if (!socketRef.current || !id) return false;
+      if (!Array.isArray(ops) || ops.length === 0) return false;
+
+      socketRef.current.emit("scene-op", {
+        drawingId: id,
+        baseSeq: serverSceneSeqRef.current,
+        clientOpId:
+          typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+        ops,
+      });
+      return true;
+    },
+    [canEditScene, id]
+  );
+
+  const svgToWebpDataUrl = useCallback(
+    async (svgMarkup: string): Promise<string | null> => {
+      if (typeof window === "undefined") return null;
+      const blob = new Blob([svgMarkup], { type: "image/svg+xml;charset=utf-8" });
+      const objectUrl = URL.createObjectURL(blob);
+      try {
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const image = new Image();
+          image.onload = () => resolve(image);
+          image.onerror = reject;
+          image.src = objectUrl;
+        });
+
+        const naturalWidth = Math.max(1, img.naturalWidth || PREVIEW_WEBP_WIDTH);
+        const naturalHeight = Math.max(1, img.naturalHeight || PREVIEW_WEBP_WIDTH);
+        const scale = Math.min(1, PREVIEW_WEBP_WIDTH / naturalWidth);
+        const targetWidth = Math.max(1, Math.round(naturalWidth * scale));
+        const targetHeight = Math.max(1, Math.round(naturalHeight * scale));
+
+        const canvas = document.createElement("canvas");
+        canvas.width = targetWidth;
+        canvas.height = targetHeight;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return null;
+
+        ctx.clearRect(0, 0, targetWidth, targetHeight);
+        ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+        return canvas.toDataURL("image/webp", PREVIEW_WEBP_QUALITY);
+      } catch {
+        return null;
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+    },
+    []
+  );
 
   const getRenderableBaselineSnapshot = useCallback((): readonly any[] => {
     if (hasRenderableElements(lastPersistedElementsRef.current)) {
@@ -196,9 +299,40 @@ export const Editor: React.FC = () => {
     []
   );
 
+  const getPointerDistance = useCallback((a: Pointer | null, b: Pointer | null): number => {
+    if (!a || !b) return Number.POSITIVE_INFINITY;
+    const dx = a.x - b.x;
+    const dy = a.y - b.y;
+    return Math.hypot(dx, dy);
+  }, []);
+
+  const interpolatePointer = useCallback((start: Pointer, target: Pointer, progress: number): Pointer => {
+    if (progress >= 1) return target;
+    if (progress <= 0) return start;
+    return {
+      x: start.x + (target.x - start.x) * progress,
+      y: start.y + (target.y - start.y) * progress,
+    };
+  }, []);
+
+  const hasCollaboratorChanged = useCallback((prev: any, next: any): boolean => {
+    if (!prev) return true;
+    const prevPointer = prev.pointer;
+    const nextPointer = next.pointer;
+    if (!prevPointer || !nextPointer) return true;
+    if (Math.abs(prevPointer.x - nextPointer.x) > 0.1) return true;
+    if (Math.abs(prevPointer.y - nextPointer.y) > 0.1) return true;
+    if (prev.button !== next.button) return true;
+    if (prev.username !== next.username) return true;
+    if (prev.color?.background !== next.color?.background) return true;
+    const prevSelectionSig = JSON.stringify(Object.keys(prev.selectedElementIds || {}).sort());
+    const nextSelectionSig = JSON.stringify(Object.keys(next.selectedElementIds || {}).sort());
+    return prevSelectionSig !== nextSelectionSig;
+  }, []);
+
   const emitFilesDeltaIfNeeded = useCallback(
     (nextFiles: Record<string, any>) => {
-      if (!socketRef.current || !id) return false;
+      if (!canEditScene) return false;
       const filesDelta = getFilesDelta(lastSyncedFilesRef.current, nextFiles || {});
       if (Object.keys(filesDelta).length === 0) return false;
 
@@ -214,22 +348,25 @@ export const Editor: React.FC = () => {
         dbg.lastFilesDeltaIds = Object.keys(filesDelta);
       }
 
-      socketRef.current.emit("element-update", {
-        drawingId: id,
-        elements: [],
-        files: filesDelta,
-        userId: me.id,
-      });
-
-      return true;
+      return emitSceneOp([
+        {
+          upsertElements: [],
+          deleteElementIds: [],
+          filesDelta,
+          appStatePatch: {},
+        },
+      ]);
     },
-    [id, me.id]
+    [canEditScene, emitSceneOp]
   );
 
   const recordElementVersion = useCallback((element: any) => {
+    const updatedValue = element?.updated;
     elementVersionMap.current.set(element.id, {
       version: element.version ?? 0,
       versionNonce: element.versionNonce ?? 0,
+      updated: typeof updatedValue === "number" ? updatedValue : Number(updatedValue) || 0,
+      syncFingerprint: buildElementSyncFingerprint(element),
     });
   }, []);
 
@@ -239,26 +376,151 @@ export const Editor: React.FC = () => {
 
     const nextVersion = element.version ?? 0;
     const nextNonce = element.versionNonce ?? 0;
+    const updatedValue = element?.updated;
+    const nextUpdated = typeof updatedValue === "number" ? updatedValue : Number(updatedValue) || 0;
 
-    return previous.version !== nextVersion || previous.versionNonce !== nextNonce;
+    if (
+      previous.version !== nextVersion ||
+      previous.versionNonce !== nextNonce ||
+      previous.updated !== nextUpdated
+    ) {
+      return true;
+    }
+
+    const nextFingerprint = buildElementSyncFingerprint(element);
+
+    return previous.syncFingerprint !== nextFingerprint;
   }, []);
+
+  const emitFinalPointerSync = useCallback(() => {
+    if (!canEditScene) return;
+    if (!excalidrawAPI.current) return;
+
+    const currentElements = excalidrawAPI.current.getSceneElementsIncludingDeleted() || [];
+    const currentFiles = excalidrawAPI.current.getFiles?.() || {};
+
+    const selectedIds = Object.keys(excalidrawAPI.current.getAppState?.().selectedElementIds || {});
+    const forcedIds = new Set<string>([...Array.from(touchedElementIdsRef.current), ...selectedIds]);
+    if (forcedIds.size === 0) return;
+
+    const forcedElements = currentElements.filter((el: any) => forcedIds.has(el.id));
+    if (forcedElements.length === 0) {
+      touchedElementIdsRef.current.clear();
+      return;
+    }
+
+    forcedElements.forEach((el: any) => {
+      recordElementVersion(el);
+    });
+
+    const filesDelta = getFilesDelta(lastSyncedFilesRef.current, currentFiles);
+    const shouldSyncFiles = Object.keys(filesDelta).length > 0;
+    if (shouldSyncFiles) {
+      lastSyncedFilesRef.current = currentFiles;
+      latestFilesRef.current = currentFiles;
+    }
+
+    const deletedIds = forcedElements
+      .filter((element: any) => element?.isDeleted === true)
+      .map((element: any) => element.id)
+      .filter((elementId: unknown): elementId is string => typeof elementId === "string");
+    emitSceneOp([
+      {
+        upsertElements: forcedElements,
+        deleteElementIds: deletedIds,
+        filesDelta: shouldSyncFiles ? filesDelta : {},
+        appStatePatch: {},
+      },
+    ]);
+
+    touchedElementIdsRef.current.clear();
+  }, [canEditScene, recordElementVersion, emitSceneOp]);
+
+  const emitCursorPacket = useCallback((pointer: Pointer, button: string) => {
+    if (!socketRef.current || !id) return;
+    const selectedElementIds = excalidrawAPI.current?.getAppState?.().selectedElementIds || {};
+    const selectionSig = JSON.stringify(Object.keys(selectedElementIds || {}).sort());
+    const selectionChanged = selectionSig !== lastPointerSelectionSigRef.current;
+
+    const payload: Record<string, any> = {
+      pointer,
+      button,
+      username: me.name,
+      userId: me.id,
+      drawingId: id,
+      color: me.color,
+    };
+    if (selectionChanged) {
+      payload.selectedElementIds = selectedElementIds;
+    }
+
+    socketRef.current.emit("cursor-move", payload);
+
+    lastPointerButtonRef.current = button;
+    lastPointerSelectionSigRef.current = selectionSig;
+    lastCursorEmit.current = Date.now();
+    lastEmittedPointerRef.current = pointer;
+  }, [id, me]);
+
+  const emitCursorPresence = useCallback((button: string = "up") => {
+    emitCursorPacket(lastPointerRef.current || { x: 0, y: 0 }, button);
+  }, [emitCursorPacket]);
+
+  const queueFinalPointerSync = useCallback(() => {
+    emitFinalPointerSync();
+    if (finalSyncTimeoutRef.current !== null) {
+      window.clearTimeout(finalSyncTimeoutRef.current);
+    }
+    finalSyncTimeoutRef.current = window.setTimeout(() => {
+      emitFinalPointerSync();
+      finalSyncTimeoutRef.current = null;
+    }, 60);
+  }, [emitFinalPointerSync]);
 
   useEffect(() => {
     isUnmounting.current = false;
     return () => {
       isUnmounting.current = true;
+      if (finalSyncTimeoutRef.current !== null) {
+        window.clearTimeout(finalSyncTimeoutRef.current);
+        finalSyncTimeoutRef.current = null;
+      }
     };
   }, []);
 
   useEffect(() => {
     if (!id || !isReady) return;
 
-    const socketUrl = import.meta.env.VITE_API_URL === '/api'
-      ? window.location.origin
-      : (import.meta.env.VITE_API_URL || 'http://localhost:8000');
+    const apiUrl = api.API_URL;
+    const usingRelativeApiBasePath = apiUrl.startsWith('/');
+    const socketUrl = (() => {
+      if (usingRelativeApiBasePath) return window.location.origin;
+      try {
+        const parsed = new URL(apiUrl);
+        return parsed.origin;
+      } catch {
+        return apiUrl;
+      }
+    })();
+    const socketPath = (() => {
+      if (usingRelativeApiBasePath) {
+        const normalized = apiUrl.endsWith('/') && apiUrl.length > 1 ? apiUrl.slice(0, -1) : apiUrl;
+        return normalized === '/' ? '/socket.io' : `${normalized}/socket.io`;
+      }
+      try {
+        const parsed = new URL(apiUrl);
+        const normalizedPath =
+          parsed.pathname.length > 1 && parsed.pathname.endsWith('/')
+            ? parsed.pathname.slice(0, -1)
+            : parsed.pathname;
+        return normalizedPath === '/' ? '/socket.io' : `${normalizedPath}/socket.io`;
+      } catch {
+        return '/socket.io';
+      }
+    })();
 
     const socket = io(socketUrl, {
-      path: '/socket.io',
+      path: socketPath,
       transports: ['websocket', 'polling'],
       withCredentials: true,
     });
@@ -281,15 +543,43 @@ export const Editor: React.FC = () => {
 
     // Start the render loop for cursors
     const renderLoop = () => {
-      if (cursorBuffer.current.size > 0 && excalidrawAPI.current) {
+      if (excalidrawAPI.current) {
         const collaborators = new Map(excalidrawAPI.current.getAppState().collaborators || []);
+        const now = performance.now();
+        let hasActiveInterpolation = false;
+        let shouldUpdateCollaborators = cursorRenderDirtyRef.current;
 
-        cursorBuffer.current.forEach((data, userId) => {
-          collaborators.set(userId, data);
+        remoteCursorStatesRef.current.forEach((state, userId) => {
+          const elapsed = now - state.targetAt;
+          const progress = Math.max(0, Math.min(1, elapsed / CURSOR_INTERPOLATION_MS));
+          const nextPointer = interpolatePointer(state.startPointer, state.targetPointer, progress);
+          if (progress < 1) {
+            hasActiveInterpolation = true;
+          }
+          if (getPointerDistance(state.pointer, nextPointer) > 0.1) {
+            state.pointer = nextPointer;
+            shouldUpdateCollaborators = true;
+          }
+
+          const collaborator = {
+            pointer: state.pointer,
+            button: state.button || 'up',
+            selectedElementIds: state.selectedElementIds || {},
+            username: state.username,
+            color: { background: state.color, stroke: state.color },
+            id: state.id,
+          };
+          const previousCollaborator = collaborators.get(userId);
+          if (hasCollaboratorChanged(previousCollaborator, collaborator)) {
+            collaborators.set(userId, collaborator);
+            shouldUpdateCollaborators = true;
+          }
         });
 
-        cursorBuffer.current.clear();
-        excalidrawAPI.current.updateScene({ collaborators });
+        if (shouldUpdateCollaborators) {
+          excalidrawAPI.current.updateScene({ collaborators });
+        }
+        cursorRenderDirtyRef.current = hasActiveInterpolation;
       }
       animationFrameId.current = requestAnimationFrame(renderLoop);
     };
@@ -300,66 +590,138 @@ export const Editor: React.FC = () => {
 
       if (excalidrawAPI.current) {
         const collaborators = new Map(excalidrawAPI.current.getAppState().collaborators || []);
+        const activeUserIds = new Set(users.filter((u) => u.isActive).map((u) => u.id));
         users.forEach(user => {
           if (!user.isActive && user.id !== me.id) {
             collaborators.delete(user.id);
+            remoteCursorStatesRef.current.delete(user.id);
           }
         });
+        for (const userId of Array.from(remoteCursorStatesRef.current.keys())) {
+          if (!activeUserIds.has(userId)) {
+            remoteCursorStatesRef.current.delete(userId);
+            collaborators.delete(userId);
+          }
+        }
+        cursorRenderDirtyRef.current = true;
         excalidrawAPI.current.updateScene({ collaborators });
       }
     });
 
     socket.on('cursor-move', (data: any) => {
-      cursorBuffer.current.set(data.userId, {
-        pointer: data.pointer,
-        button: data.button || 'up',
-        selectedElementIds: data.selectedElementIds || {},
-        username: data.username,
-        color: { background: data.color, stroke: data.color },
+      if (!data || typeof data.userId !== "string") return;
+      if (!data.pointer || typeof data.pointer.x !== "number" || typeof data.pointer.y !== "number") return;
+      const pointer: Pointer = { x: data.pointer.x, y: data.pointer.y };
+      const existing = remoteCursorStatesRef.current.get(data.userId);
+      const selectionFromPayload =
+        data.selectedElementIds && typeof data.selectedElementIds === "object"
+          ? data.selectedElementIds
+          : existing?.selectedElementIds || {};
+      const button = typeof data.button === "string" ? data.button : existing?.button || "up";
+      const username = typeof data.username === "string" ? data.username : existing?.username || "User";
+      const color = typeof data.color === "string" ? data.color : existing?.color || "#4f46e5";
+
+      remoteCursorStatesRef.current.set(data.userId, {
         id: data.userId,
+        username,
+        color,
+        button,
+        selectedElementIds: selectionFromPayload,
+        pointer: existing?.pointer || pointer,
+        startPointer: existing?.pointer || pointer,
+        targetPointer: pointer,
+        targetAt: performance.now(),
       });
+      cursorRenderDirtyRef.current = true;
     });
 
-    socket.on('element-update', ({ elements, files }: { elements: any[]; files?: Record<string, any> }) => {
+    const applyRemoteOps = (ops: any[]) => {
       if (!excalidrawAPI.current) return;
 
       isSyncing.current = true;
+      let nextElements = excalidrawAPI.current.getSceneElementsIncludingDeleted() || [];
+      let nextFiles = lastSyncedFilesRef.current || {};
 
-      const currentAppState = excalidrawAPI.current.getAppState();
-      const mySelectedIds = currentAppState.selectedElementIds || {};
+      for (const op of ops) {
+        const remoteElements = Array.isArray(op?.upsertElements) ? op.upsertElements : [];
+        if (remoteElements.length > 0) {
+          nextElements = reconcileElements(nextElements, remoteElements);
+          remoteElements.forEach((element: any) => {
+            recordElementVersion(element);
+          });
+        }
 
-      // Don't overwrite elements I'm actively editing/dragging in this tab,
-      // BUT always apply remote deletions so all tabs converge.
-      const validRemoteElements = elements.filter(
-        (el: any) => el?.isDeleted || !mySelectedIds[el.id]
-      );
+        const deleteIds = Array.isArray(op?.deleteElementIds) ? op.deleteElementIds : [];
+        if (deleteIds.length > 0) {
+          const deleteSet = new Set(deleteIds.filter((value: unknown): value is string => typeof value === "string"));
+          if (deleteSet.size > 0) {
+            nextElements = nextElements.map((element: any) =>
+              deleteSet.has(element.id) ? { ...element, isDeleted: true } : element
+            );
+          }
+        }
 
-      const localElements = excalidrawAPI.current.getSceneElementsIncludingDeleted();
-      const mergedElements = reconcileElements(localElements, validRemoteElements);
+        const incomingFiles = op?.filesDelta && typeof op.filesDelta === "object" ? op.filesDelta : {};
+        if (Object.keys(incomingFiles).length > 0) {
+          nextFiles = { ...nextFiles, ...incomingFiles };
+          if (typeof excalidrawAPI.current.addFiles === "function") {
+            excalidrawAPI.current.addFiles(Object.values(incomingFiles));
+          }
+        }
+      }
 
-      validRemoteElements.forEach((el: any) => {
-        recordElementVersion(el);
+      excalidrawAPI.current.updateScene({ elements: nextElements });
+      latestElementsRef.current = nextElements;
+      latestFilesRef.current = nextFiles;
+      lastSyncedFilesRef.current = nextFiles;
+      isSyncing.current = false;
+    };
+
+    socket.on("scene-snapshot", (snapshot: any) => {
+      if (!excalidrawAPI.current) return;
+      if (!snapshot || typeof snapshot !== "object") return;
+      const snapshotSeq = typeof snapshot.seq === "number" ? snapshot.seq : 0;
+      if (snapshotSeq < serverSceneSeqRef.current) return;
+
+      const elements = Array.isArray(snapshot.elements) ? snapshot.elements : [];
+      const files = snapshot.files && typeof snapshot.files === "object" ? snapshot.files : {};
+      serverSceneSeqRef.current = snapshotSeq;
+
+      elementVersionMap.current.clear();
+      elements.forEach((element: any) => {
+        recordElementVersion(element);
       });
 
-      const incomingFiles = files || {};
-      const shouldUpdateFiles = Object.keys(incomingFiles).length > 0;
-      const nextFiles = shouldUpdateFiles
-        ? { ...lastSyncedFilesRef.current, ...incomingFiles }
-        : lastSyncedFilesRef.current;
-
-      if (shouldUpdateFiles && typeof excalidrawAPI.current.addFiles === "function") {
-        // Excalidraw manages binary files separately from scene elements; updateScene(files)
-        // is not reliable for syncing pasted images across tabs.
-        excalidrawAPI.current.addFiles(Object.values(incomingFiles));
+      isSyncing.current = true;
+      if (Object.keys(files).length > 0 && typeof excalidrawAPI.current.addFiles === "function") {
+        excalidrawAPI.current.addFiles(Object.values(files));
       }
-
-      excalidrawAPI.current.updateScene({ elements: mergedElements });
-      latestElementsRef.current = mergedElements;
-      if (shouldUpdateFiles) {
-        latestFilesRef.current = nextFiles;
-        lastSyncedFilesRef.current = nextFiles;
-      }
+      excalidrawAPI.current.updateScene({ elements });
+      latestElementsRef.current = elements;
+      latestFilesRef.current = files;
+      lastSyncedFilesRef.current = files;
       isSyncing.current = false;
+    });
+
+    socket.on("scene-op-applied", (payload: any) => {
+      const seq = typeof payload?.seq === "number" ? payload.seq : null;
+      if (seq !== null && seq > serverSceneSeqRef.current) {
+        serverSceneSeqRef.current = seq;
+      }
+      const ops = Array.isArray(payload?.ops) ? payload.ops : [];
+      if (ops.length === 0) return;
+      applyRemoteOps(ops);
+    });
+
+    socket.on('element-update', ({ elements, files }: { elements: any[]; files?: Record<string, any> }) => {
+      applyRemoteOps([
+        {
+          upsertElements: Array.isArray(elements) ? elements : [],
+          deleteElementIds: [],
+          filesDelta: files || {},
+          appStatePatch: {},
+        },
+      ]);
     });
 
 
@@ -384,26 +746,60 @@ export const Editor: React.FC = () => {
       document.removeEventListener('mouseleave', onMouseLeave);
       socket.off('presence-update');
       socket.off('cursor-move');
+      socket.off('scene-snapshot');
+      socket.off('scene-op-applied');
       socket.off('element-update');
       socket.disconnect();
       cancelAnimationFrame(animationFrameId.current);
+      remoteCursorStatesRef.current.clear();
+      cursorRenderDirtyRef.current = false;
     };
-  }, [id, me, isReady, recordElementVersion]);
+  }, [id, me, isReady, recordElementVersion, getPointerDistance, hasCollaboratorChanged, interpolatePointer]);
 
   const onPointerUpdate = useCallback((payload: any) => {
     const now = Date.now();
-    if (now - lastCursorEmit.current > 50 && socketRef.current) {
-      socketRef.current.emit('cursor-move', {
-        pointer: payload.pointer,
-        button: payload.button,
-        username: me.name,
-        userId: me.id,
-        drawingId: id,
-        color: me.color
-      });
-      lastCursorEmit.current = now;
+    const hasPointer = payload?.pointer && typeof payload.pointer.x === "number" && typeof payload.pointer.y === "number";
+    const pointer: Pointer = hasPointer
+      ? payload.pointer
+      : (lastPointerRef.current || { x: 0, y: 0 });
+    if (hasPointer) {
+      lastPointerRef.current = pointer;
     }
-  }, [id, me]);
+    const button = typeof payload?.button === "string" ? payload.button : "up";
+    const selectedElementIdsFromPayload =
+      (payload?.selectedElementIds && typeof payload.selectedElementIds === "object")
+        ? payload.selectedElementIds
+        : (excalidrawAPI.current?.getAppState?.().selectedElementIds || {});
+    const selectedElementIds = selectedElementIdsFromPayload;
+    const selectionSig = JSON.stringify(
+      Object.keys(selectedElementIds || {}).sort()
+    );
+    const forceEmit =
+      button !== lastPointerButtonRef.current ||
+      selectionSig !== lastPointerSelectionSigRef.current;
+    const pointerMovedDistance = getPointerDistance(pointer, lastEmittedPointerRef.current);
+    const pointerMoved = pointerMovedDistance >= 0.1;
+    if (!pointerMoved && !forceEmit) {
+      return;
+    }
+    const emitIntervalMs = pointerMovedDistance <= CURSOR_TINY_MOVE_PX
+      ? CURSOR_SLOW_EMIT_MS
+      : CURSOR_FAST_EMIT_MS;
+
+    if (socketRef.current && (now - lastCursorEmit.current > emitIntervalMs || forceEmit)) {
+      emitCursorPacket(pointer, button);
+    }
+    const isPointerDown = button && button !== "up";
+    if (isPointerDown) {
+      pointerDownRef.current = true;
+    } else if (pointerDownRef.current) {
+      pointerDownRef.current = false;
+      queueFinalPointerSync();
+      requestAnimationFrame(() => {
+        emitCursorPresence("up");
+      });
+    }
+  }, [queueFinalPointerSync, emitCursorPresence, emitCursorPacket, getPointerDistance]);
 
   // Refs for API interaction
   const excalidrawAPI = useRef<any>(null);
@@ -433,10 +829,15 @@ export const Editor: React.FC = () => {
         const nextFiles = api.getFiles?.() || {};
         const didEmit = emitFilesDeltaIfNeeded(nextFiles);
 
-        // Persist after file data becomes available so new tabs (tab3) load correctly.
-        if (didEmit && id && latestAppStateRef.current && debouncedSaveRef.current) {
+        // Keep preview in sync after async file data becomes available.
+        if (didEmit && id && latestAppStateRef.current) {
           hasSceneChangesSinceLoadRef.current = true;
-          debouncedSaveRef.current(id, latestElementsRef.current, latestAppStateRef.current, latestFilesRef.current || {});
+          queuePreviewSaveRef.current?.({
+            drawingId: id,
+            elements: latestElementsRef.current,
+            appState: latestAppStateRef.current,
+            files: latestFilesRef.current || {},
+          });
         }
       };
     }
@@ -506,101 +907,16 @@ export const Editor: React.FC = () => {
   const savePreviewRef = useRef<((drawingId: string, elements: readonly any[], appState: any, files: any) => Promise<void>) | null>(null);
   const saveLibraryRef = useRef<((items: any[]) => Promise<void>) | null>(null);
 
-  saveDataRef.current = async (drawingId: string, elements: readonly any[], appState: any, files?: Record<string, any>) => {
+  saveDataRef.current = async (drawingId: string, _elements: readonly any[], _appState: any, _files?: Record<string, any>) => {
     if (!drawingId) return;
 
     try {
-      const persistableAppState = {
-        ...appState,
-        viewBackgroundColor: appState?.viewBackgroundColor || '#ffffff',
-        gridSize: appState?.gridSize || null,
-      };
-
-      const candidateElements = Array.isArray(elements) ? elements : [];
-      const {
-        snapshot: safeElements,
-        prevented,
-        staleEmptySnapshot,
-        staleNonRenderableSnapshot,
-      } = resolveSafeSnapshot(candidateElements);
-      const persistableElements = Array.from(safeElements);
-      if (suspiciousBlankLoadRef.current && !hasRenderableElements(persistableElements)) {
-        console.warn("[Editor] Blocking non-renderable save due to suspicious blank load", {
-          drawingId,
-          elementCount: persistableElements.length,
-        });
-        return;
-      }
-      if (staleEmptySnapshot || staleNonRenderableSnapshot) {
-        console.warn("[Editor] Skipping stale snapshot save", {
-          drawingId,
-          candidateElementCount: candidateElements.length,
-          fallbackElementCount: persistableElements.length,
-          prevented,
-          staleEmptySnapshot,
-          staleNonRenderableSnapshot,
-        });
-        return;
-      }
-      const persistableFiles = files ?? latestFilesRef.current ?? {};
-      const normalizedElements = normalizeImageElementStatus(
-        persistableElements,
-        persistableFiles
-      );
-      const normalizedElementsForSave = Array.from(normalizedElements);
-
-      console.log("[Editor] Saving drawing", {
-        drawingId,
-        elementCount: normalizedElementsForSave.length,
-        hasRenderableElements: hasRenderableElements(normalizedElementsForSave),
-        appState: persistableAppState,
-      });
-
-      const persistScene = async (attempt: number): Promise<void> => {
-        try {
-          const updated = await api.updateDrawing(drawingId, {
-            elements: normalizedElementsForSave,
-            appState: persistableAppState,
-            files: persistableFiles,
-            version: currentDrawingVersionRef.current ?? undefined,
-          });
-          if (typeof updated.version === "number") {
-            currentDrawingVersionRef.current = updated.version;
-          }
-          lastPersistedElementsRef.current = normalizedElementsForSave;
-          console.log("[Editor] Save complete", { drawingId });
-        } catch (err) {
-          if (api.isAxiosError(err) && err.response?.status === 409) {
-            const reportedVersion = Number(err.response?.data?.currentVersion);
-            const hasReportedVersion = Number.isInteger(reportedVersion) && reportedVersion > 0;
-            if (hasReportedVersion) {
-              currentDrawingVersionRef.current = reportedVersion;
-            }
-
-            if (attempt === 0 && hasReportedVersion) {
-              console.warn("[Editor] Version conflict while saving drawing, retrying once", {
-                drawingId,
-                currentVersion: reportedVersion,
-              });
-              await persistScene(1);
-              return;
-            }
-
-            throw new DrawingSaveConflictError();
-          }
-
-          throw err;
-        }
-      };
-
-      await persistScene(0);
+      await api.flushDrawingScene(drawingId);
+      hasSceneChangesSinceLoadRef.current = false;
+      lastPersistedElementsRef.current = latestElementsRef.current;
+      console.log("[Editor] Flush complete", { drawingId });
     } catch (err) {
-      if (err instanceof DrawingSaveConflictError) {
-        console.warn("[Editor] Version conflict while saving drawing", { drawingId });
-        toast.error("Drawing changed in another tab. Refresh to load latest.");
-        throw err;
-      }
-      console.error('Failed to save drawing', err);
+      console.error('Failed to flush drawing', err);
       toast.error("Failed to save changes");
       throw err;
     }
@@ -678,17 +994,40 @@ export const Editor: React.FC = () => {
         },
         files: currentFiles,
       });
-      const preview = svg.outerHTML;
+      const svgPreview = svg.outerHTML;
+      let preview = svgPreview;
+      if (svgPreview.length > MAX_PREVIEW_PAYLOAD_BYTES) {
+        const webpPreview = await svgToWebpDataUrl(svgPreview);
+        if (typeof webpPreview === "string" && webpPreview.length <= MAX_PREVIEW_PAYLOAD_BYTES) {
+          preview = webpPreview;
+        } else {
+          console.warn("[Editor] Skipping oversized preview payload", {
+            drawingId,
+            svgPreviewBytes: svgPreview.length,
+            webpPreviewBytes: webpPreview?.length ?? null,
+            maxPreviewBytes: MAX_PREVIEW_PAYLOAD_BYTES,
+          });
+          return;
+        }
+      }
 
       console.log("[Editor] Saving preview", {
         drawingId,
         elementCount: normalizedSnapshot.length,
       });
 
-      await api.updateDrawing(drawingId, { preview });
+      if (lastSavedPreviewRef.current === preview) {
+        previewDirtyRef.current = false;
+        return;
+      }
+
+      await api.updateDrawingPreview(drawingId, preview);
+      lastSavedPreviewRef.current = preview;
+      previewDirtyRef.current = false;
 
       console.log("[Editor] Preview save complete", { drawingId });
     } catch (err) {
+      previewDirtyRef.current = true;
       console.error('Failed to save preview', err);
     }
   };
@@ -705,22 +1044,33 @@ export const Editor: React.FC = () => {
   };
 
 
-  const debouncedSave = useCallback(
-    debounce((drawingId, elements, appState, files) => {
-      enqueueSceneSave(drawingId, elements, appState, files);
-    }, 1000),
-    [enqueueSceneSave] // Stable queue wrapper avoids concurrent version conflicts
-  );
-  // Allow non-hook code (e.g., Excalidraw API wrappers) to trigger debounced saves.
-  debouncedSaveRef.current = debouncedSave;
   const debouncedSavePreview = useCallback(
     debounce((drawingId, elements, appState, files) => {
       if (savePreviewRef.current) {
         savePreviewRef.current(drawingId, elements, appState, files);
       }
-    }, 10000),
+    }, PREVIEW_IDLE_DEBOUNCE_MS),
     []
   );
+
+  queuePreviewSaveRef.current = ({
+    drawingId,
+    elements,
+    appState,
+    files,
+    immediate = false,
+  }) => {
+    if (!drawingId || !appState) return;
+    previewDirtyRef.current = true;
+    if (immediate) {
+      debouncedSavePreview.cancel();
+      if (savePreviewRef.current) {
+        void savePreviewRef.current(drawingId, elements, appState, files);
+      }
+      return;
+    }
+    debouncedSavePreview(drawingId, elements, appState, files);
+  };
 
   const debouncedSaveLibrary = useCallback(
     debounce((items: any[]) => {
@@ -733,20 +1083,73 @@ export const Editor: React.FC = () => {
 
   useEffect(() => {
     return () => {
-      debouncedSave.cancel();
       debouncedSavePreview.cancel();
     };
-  }, [debouncedSave, debouncedSavePreview]);
+  }, [debouncedSavePreview]);
+
+  const flushPendingSavesForLifecycle = useCallback(() => {
+    if (!canEditScene || !id) return;
+
+    emitFinalPointerSync();
+    debouncedSavePreview.flush();
+    if (previewDirtyRef.current && savePreviewRef.current && latestAppStateRef.current) {
+      void savePreviewRef.current(
+        id,
+        latestElementsRef.current,
+        latestAppStateRef.current,
+        latestFilesRef.current || {}
+      );
+    }
+    if (socketRef.current) {
+      socketRef.current.emit("scene-flush", { drawingId: id });
+    }
+    void api.flushDrawingScene(id).catch(() => {
+      // Best-effort flush during lifecycle events.
+    });
+  }, [canEditScene, id, debouncedSavePreview, emitFinalPointerSync]);
+
+  useEffect(() => {
+    if (!id || !canEditScene) return;
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        flushPendingSavesForLifecycle();
+      }
+    };
+
+    const handlePageHide = () => {
+      flushPendingSavesForLifecycle();
+    };
+
+    const handleBeforeUnload = () => {
+      flushPendingSavesForLifecycle();
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("pagehide", handlePageHide);
+    window.addEventListener("beforeunload", handleBeforeUnload);
+
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("pagehide", handlePageHide);
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+    };
+  }, [id, canEditScene, flushPendingSavesForLifecycle]);
 
   const broadcastChanges = useCallback(
     throttle((elements: readonly any[], currentFiles?: Record<string, any>) => {
-      if (!socketRef.current || !id) return;
+      if (!canEditScene) return;
+      if (!id) return;
 
       const changes: any[] = [];
+      const selectedIds = new Set<string>(
+        Object.keys(excalidrawAPI.current?.getAppState?.().selectedElementIds || {})
+      );
 
       elements.forEach((el) => {
-        if (hasElementChanged(el)) {
+        if (hasElementChanged(el) || selectedIds.has(el.id)) {
           changes.push(el);
+          touchedElementIdsRef.current.add(el.id);
           recordElementVersion(el);
         }
       });
@@ -764,15 +1167,24 @@ export const Editor: React.FC = () => {
       }
 
       if (changes.length > 0 || shouldSyncFiles) {
-        socketRef.current.emit('element-update', {
-          drawingId: id,
-          elements: changes.length > 0 ? changes : [],
-          files: shouldSyncFiles ? filesDelta : undefined,
-          userId: me.id
-        });
+        const deletedIds = changes
+          .filter((element: any) => element?.isDeleted === true)
+          .map((element: any) => element.id)
+          .filter((elementId: unknown): elementId is string => typeof elementId === "string");
+        emitSceneOp([
+          {
+            upsertElements: changes.length > 0 ? changes : [],
+            deleteElementIds: deletedIds,
+            filesDelta: shouldSyncFiles ? filesDelta : {},
+            appStatePatch: {
+              viewBackgroundColor: latestAppStateRef.current?.viewBackgroundColor,
+              gridSize: latestAppStateRef.current?.gridSize ?? null,
+            },
+          },
+        ]);
       }
     }, 100, { leading: true, trailing: true }),
-    [id, hasElementChanged, recordElementVersion]
+    [id, hasElementChanged, recordElementVersion, canEditScene, emitSceneOp]
   );
 
   useEffect(() => {
@@ -784,10 +1196,24 @@ export const Editor: React.FC = () => {
     initialSceneElementsRef.current = [];
     latestFilesRef.current = {};
     lastSyncedFilesRef.current = {};
-    currentDrawingVersionRef.current = null;
     lastPersistedElementsRef.current = [];
     suspiciousBlankLoadRef.current = false;
     hasSceneChangesSinceLoadRef.current = false;
+    touchedElementIdsRef.current.clear();
+    pointerDownRef.current = false;
+    if (finalSyncTimeoutRef.current !== null) {
+      window.clearTimeout(finalSyncTimeoutRef.current);
+      finalSyncTimeoutRef.current = null;
+    }
+    serverSceneSeqRef.current = 0;
+    remoteCursorStatesRef.current.clear();
+    cursorRenderDirtyRef.current = false;
+    lastPointerButtonRef.current = "up";
+    lastPointerSelectionSigRef.current = "{}";
+    lastPointerRef.current = null;
+    lastEmittedPointerRef.current = null;
+    previewDirtyRef.current = false;
+    lastSavedPreviewRef.current = null;
     excalidrawAPI.current = null;
     setIsReady(false);
     setIsSceneLoading(true);
@@ -797,22 +1223,36 @@ export const Editor: React.FC = () => {
     const loadData = async () => {
       if (!id) {
         setInitialData(buildEmptyScene());
+        setAccessRole('owner');
         setIsSceneLoading(false);
         return;
       }
       try {
+        const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+        const shareToken = hashParams.get('share') || undefined;
         const [data, libraryItems] = await Promise.all([
-          api.getDrawing(id),
+          api.getDrawing(id, { shareToken }),
           api.getLibrary().catch((err) => {
             console.warn('Failed to load library, using empty:', err);
             return [];
           })
         ]);
+        if (shareToken) {
+          hashParams.delete('share');
+          const nextHash = hashParams.toString();
+          window.history.replaceState(
+            null,
+            '',
+            `${window.location.pathname}${window.location.search}${nextHash ? `#${nextHash}` : ''}`
+          );
+        }
+        setAccessRole((data.accessRole || 'owner') as DrawingAccessRole);
         setDrawingName(data.name);
 
         const elements = data.elements || [];
         const files = data.files || {};
         const hasPreview = typeof data.preview === "string" && data.preview.trim().length > 0;
+        lastSavedPreviewRef.current = hasPreview ? data.preview!.trim() : null;
         const loadedRenderable = hasRenderableElements(elements);
         suspiciousBlankLoadRef.current = !loadedRenderable && hasPreview;
         hasSceneChangesSinceLoadRef.current = false;
@@ -828,7 +1268,6 @@ export const Editor: React.FC = () => {
         initialSceneElementsRef.current = elements;
         latestFilesRef.current = files;
         lastSyncedFilesRef.current = files;
-        currentDrawingVersionRef.current = typeof data.version === "number" ? data.version : null;
         lastPersistedElementsRef.current = elements;
 
         elements.forEach((el: any) => {
@@ -874,11 +1313,11 @@ export const Editor: React.FC = () => {
         initialSceneElementsRef.current = [];
         latestFilesRef.current = {};
         lastSyncedFilesRef.current = {};
-        currentDrawingVersionRef.current = null;
         lastPersistedElementsRef.current = [];
         suspiciousBlankLoadRef.current = false;
         hasSceneChangesSinceLoadRef.current = false;
         setLoadError(message);
+        setAccessRole('owner');
         setInitialData(null);
       } finally {
         setIsSceneLoading(false);
@@ -892,6 +1331,7 @@ export const Editor: React.FC = () => {
     const handleKeyDown = async (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === 's') {
         e.preventDefault();
+        if (!canEditScene) return;
         if (excalidrawAPI.current && saveDataRef.current && savePreviewRef.current) {
           const elements = excalidrawAPI.current.getSceneElementsIncludingDeleted();
           const {
@@ -913,15 +1353,17 @@ export const Editor: React.FC = () => {
             });
           }
           if (!id) return;
-          await enqueueSceneSave(id, safeElements, appState, files);
-          savePreviewRef.current(id, safeElements, appState, files);
+          await Promise.all([
+            enqueueSceneSave(id, safeElements, appState, files),
+            savePreviewRef.current(id, safeElements, appState, files),
+          ]);
           toast.success("Saved changes to server");
         }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [enqueueSceneSave, id, resolveSafeSnapshot]);
+  }, [enqueueSceneSave, id, resolveSafeSnapshot, canEditScene]);
 
   const handleCanvasChange = useCallback((elements: readonly any[], appState: any, files?: Record<string, any>) => {
     if (isUnmounting.current) {
@@ -930,6 +1372,7 @@ export const Editor: React.FC = () => {
     }
 
     if (isSyncing.current) return;
+    if (!canEditScene) return;
 
     latestAppStateRef.current = appState;
 
@@ -1029,25 +1472,20 @@ export const Editor: React.FC = () => {
     const filesSnapshot = currentFiles;
     latestFilesRef.current = filesSnapshot;
 
-    // Trigger Fast Save
-    console.log("[Editor] Queueing save", {
-      drawingId: id,
-      elementCount: allElements.length,
-      hasRenderableElements: hasRenderable,
-    });
-    if (id) {
-      debouncedSave(id, allElements, appState, filesSnapshot);
-    }
-
     // Trigger Slow Preview Gen
     console.log("[Editor] Queueing preview save", {
       drawingId: id,
       fileCount: Object.keys(filesSnapshot).length,
     });
     if (id) {
-      debouncedSavePreview(id, allElements, appState, filesSnapshot);
+      queuePreviewSaveRef.current?.({
+        drawingId: id,
+        elements: allElements,
+        appState,
+        files: filesSnapshot,
+      });
     }
-  }, [debouncedSave, debouncedSavePreview, broadcastChanges, id, resolveSafeSnapshot]);
+  }, [broadcastChanges, id, resolveSafeSnapshot, canEditScene]);
 
   // Ensure file-only updates (e.g. pasted image dataURL arriving asynchronously)
   // are still broadcast to collaborators AND persisted to the server.
@@ -1063,18 +1501,15 @@ export const Editor: React.FC = () => {
       const nextFiles = excalidrawAPI.current.getFiles?.() || {};
       const didEmit = emitFilesDeltaIfNeeded(nextFiles);
 
-      // Persist after file data becomes available (covers the "tab 3" case).
-      if (didEmit && latestAppStateRef.current && debouncedSaveRef.current) {
+      // Keep preview updated after async image data becomes available.
+      if (didEmit && latestAppStateRef.current) {
         hasSceneChangesSinceLoadRef.current = true;
-        debouncedSaveRef.current(id, latestElementsRef.current, latestAppStateRef.current, nextFiles);
-        if (savePreviewRef.current) {
-          void savePreviewRef.current(
-            id,
-            latestElementsRef.current,
-            latestAppStateRef.current,
-            nextFiles
-          );
-        }
+        queuePreviewSaveRef.current?.({
+          drawingId: id,
+          elements: latestElementsRef.current,
+          appState: latestAppStateRef.current,
+          files: nextFiles,
+        });
       }
     }, 1000);
 
@@ -1082,6 +1517,7 @@ export const Editor: React.FC = () => {
   }, [id, isReady, emitFilesDeltaIfNeeded]);
 
   const handleRenameSubmit = async (e: React.FormEvent) => {
+    if (!isOwner) return;
     e.preventDefault();
     if (newName.trim() && id) {
       setDrawingName(newName);
@@ -1102,15 +1538,70 @@ export const Editor: React.FC = () => {
 
   // Disable native Excalidraw save dialogs
 
+  const loadShareLinks = useCallback(async () => {
+    if (!id || !sharingAvailable) return;
+    setIsLoadingShareLinks(true);
+    try {
+      const links = await api.getDrawingShareLinks(id);
+      setShareLinks({
+        viewer: toShareUrl(links.drawingId, links.viewerToken),
+        editor: toShareUrl(links.drawingId, links.editorToken),
+      });
+    } catch (error) {
+      console.error('Failed to load share links', error);
+      toast.error('Failed to load share links');
+    } finally {
+      setIsLoadingShareLinks(false);
+    }
+  }, [id, sharingAvailable, toShareUrl]);
+
+  const handleCopyShareLink = useCallback(async (role: ShareLinkRole) => {
+    const url = shareLinks?.[role];
+    if (!url) return;
+    try {
+      await navigator.clipboard.writeText(url);
+      toast.success(`${role === 'viewer' ? 'Viewer' : 'Editor'} link copied`);
+    } catch {
+      toast.error('Failed to copy link');
+    }
+  }, [shareLinks]);
+
+  const handleRotateShareLink = useCallback(async (role: ShareLinkRole) => {
+    if (!id) return;
+    setRotatingRole(role);
+    try {
+      const res = await api.rotateDrawingShareLink(id, role);
+      setShareLinks((prev) => ({
+        viewer: role === 'viewer' ? toShareUrl(res.drawingId, res.token) : (prev?.viewer || ''),
+        editor: role === 'editor' ? toShareUrl(res.drawingId, res.token) : (prev?.editor || ''),
+      }));
+      toast.success(`${role === 'viewer' ? 'Viewer' : 'Editor'} link rotated`);
+    } catch (error) {
+      console.error('Failed to rotate share link', error);
+      toast.error('Failed to rotate link');
+    } finally {
+      setRotatingRole(null);
+    }
+  }, [id, toShareUrl]);
+
+  useEffect(() => {
+    if (!showShareModal) return;
+    void loadShareLinks();
+  }, [showShareModal, loadShareLinks]);
+
   const handleBackClick = async () => {
     if (isSavingOnLeave) return; // Prevent double clicks
+    if (!canEditScene) {
+      navigate('/');
+      return;
+    }
 
     setIsSavingOnLeave(true);
     let shouldNavigate = false;
 
     // Save drawing and generate preview before navigating
     try {
-      if (!(excalidrawAPI.current && saveDataRef.current && savePreviewRef.current)) {
+      if (!(excalidrawAPI.current && saveDataRef.current)) {
         // If editor API is not ready, allow navigation instead of trapping the user.
         shouldNavigate = true;
       } else if (!hasSceneChangesSinceLoadRef.current) {
@@ -1150,7 +1641,7 @@ export const Editor: React.FC = () => {
         } else {
           await Promise.all([
             enqueueSceneSave(id, safeElements, appState, files, { suppressErrors: false }),
-            savePreviewRef.current(id, safeElements, appState, files)
+            savePreviewRef.current?.(id, safeElements, appState, files),
           ]);
           console.log("[Editor] Saved on back navigation", { drawingId: id });
           shouldNavigate = true;
@@ -1205,8 +1696,15 @@ export const Editor: React.FC = () => {
             </form>
           ) : (
             <h1
-              className="font-medium text-gray-900 dark:text-white px-2 py-1 hover:bg-gray-100 dark:hover:bg-neutral-800 rounded cursor-text"
-              onDoubleClick={() => { setNewName(drawingName); setIsRenaming(true); }}
+              className={clsx(
+                "font-medium text-gray-900 dark:text-white px-2 py-1 rounded",
+                isOwner ? "hover:bg-gray-100 dark:hover:bg-neutral-800 cursor-text" : "cursor-default"
+              )}
+              onDoubleClick={() => {
+                if (!isOwner) return;
+                setNewName(drawingName);
+                setIsRenaming(true);
+              }}
             >
               {drawingName}
             </h1>
@@ -1246,6 +1744,19 @@ export const Editor: React.FC = () => {
           >
             <Download size={20} />
           </button>
+
+          {sharingAvailable && (
+            <>
+              <div className="h-6 w-px bg-gray-300 dark:bg-gray-700" />
+              <button
+                onClick={() => setShowShareModal(true)}
+                className="p-2 hover:bg-gray-100 dark:hover:bg-neutral-800 rounded-lg text-gray-600 dark:text-gray-300 transition-colors"
+                title="Share drawing"
+              >
+                <Share2 size={20} />
+              </button>
+            </>
+          )}
 
           <div className="h-6 w-px bg-gray-300 dark:bg-gray-700" />
 
@@ -1320,6 +1831,7 @@ export const Editor: React.FC = () => {
             onLibraryChange={handleLibraryChange}
             excalidrawAPI={setExcalidrawAPI}
             UIOptions={UIOptions}
+            viewModeEnabled={!canEditScene}
           />
         ) : (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 text-gray-500 dark:text-gray-400">
@@ -1329,6 +1841,71 @@ export const Editor: React.FC = () => {
           </div>
         )}
         <Toaster position="bottom-center" />
+
+        {showShareModal && (
+          <div
+            className="fixed inset-0 z-40 bg-black/30 flex items-center justify-center p-4"
+            onClick={() => setShowShareModal(false)}
+          >
+            <div
+              className="w-full max-w-lg rounded-2xl border-2 border-black dark:border-neutral-700 bg-white dark:bg-neutral-900 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] dark:shadow-[4px_4px_0px_0px_rgba(255,255,255,0.2)] p-5"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <h2 className="text-lg font-bold text-gray-900 dark:text-white">Share Drawing</h2>
+              <p className="mt-1 text-sm text-gray-600 dark:text-gray-400">
+                Anyone with a link must still be logged in to access this drawing.
+              </p>
+
+              {isLoadingShareLinks || !shareLinks ? (
+                <div className="mt-6 flex items-center gap-2 text-gray-600 dark:text-gray-300">
+                  <Loader2 size={16} className="animate-spin" />
+                  <span className="text-sm">Loading share links...</span>
+                </div>
+              ) : (
+                <div className="mt-5 space-y-4">
+                  {(['viewer', 'editor'] as ShareLinkRole[]).map((role) => (
+                    <div key={role} className="rounded-xl border border-gray-200 dark:border-neutral-700 p-3">
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="text-sm font-semibold text-gray-900 dark:text-white capitalize">{role}</span>
+                        <button
+                          onClick={() => handleRotateShareLink(role)}
+                          disabled={rotatingRole === role}
+                          className="inline-flex items-center gap-1 text-xs px-2 py-1 rounded-md border border-gray-300 dark:border-neutral-600 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-neutral-800 disabled:opacity-50"
+                        >
+                          {rotatingRole === role ? <Loader2 size={12} className="animate-spin" /> : <RotateCcw size={12} />}
+                          Rotate
+                        </button>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          readOnly
+                          value={shareLinks[role]}
+                          className="flex-1 text-xs px-2 py-2 rounded-md border border-gray-300 dark:border-neutral-700 bg-gray-50 dark:bg-neutral-800 text-gray-700 dark:text-gray-200"
+                        />
+                        <button
+                          onClick={() => handleCopyShareLink(role)}
+                          className="inline-flex items-center gap-1 text-xs px-2 py-2 rounded-md border border-gray-300 dark:border-neutral-600 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-neutral-800"
+                        >
+                          <Copy size={12} />
+                          Copy
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="mt-5 flex justify-end">
+                <button
+                  onClick={() => setShowShareModal(false)}
+                  className="px-4 py-2 rounded-lg border-2 border-black dark:border-neutral-700 bg-white dark:bg-neutral-900 text-gray-900 dark:text-gray-100 font-semibold hover:bg-gray-50 dark:hover:bg-neutral-800 transition-colors"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

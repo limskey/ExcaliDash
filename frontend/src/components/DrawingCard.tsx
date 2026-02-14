@@ -7,7 +7,7 @@ import { formatDistanceToNow } from 'date-fns';
 import clsx from 'clsx';
 // import { exportToSvg } from "@excalidraw/excalidraw"; // Lazy load this instead
 import { exportDrawingToFile } from '../utils/exportUtils';
-import { previewHasEmbeddedImages } from '../utils/previewSvg';
+import { isPreviewImageDataUrl, previewHasEmbeddedImages } from '../utils/previewSvg';
 
 import * as api from '../api';
 
@@ -56,6 +56,7 @@ interface DrawingCardProps {
   onDragStart?: (e: React.DragEvent, id: string) => void;
   onMouseDown?: (e: React.MouseEvent, id: string) => void;
   onPreviewGenerated?: (id: string, preview: string) => void;
+  canManage?: boolean;
 }
 
 const ContextMenuPortal: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -76,6 +77,7 @@ export const DrawingCard: React.FC<DrawingCardProps> = ({
   onDragStart,
   onMouseDown,
   onPreviewGenerated,
+  canManage = true,
 }) => {
   const [isRenaming, setIsRenaming] = useState(false);
   const [showMoveSubmenu, setShowMoveSubmenu] = useState(false);
@@ -87,6 +89,7 @@ export const DrawingCard: React.FC<DrawingCardProps> = ({
   const [exportError, setExportError] = useState<string | null>(null);
   const [fullData, setFullData] = useState<HydratedDrawingData | null>(null);
   const hasEmbeddedImages = previewHasEmbeddedImages(previewSvg);
+  const isImagePreview = isPreviewImageDataUrl(previewSvg);
 
   const fullDataRef = React.useRef(fullData);
   fullDataRef.current = fullData;
@@ -158,8 +161,7 @@ export const DrawingCard: React.FC<DrawingCardProps> = ({
         const previewHtml = svg.outerHTML;
         setPreviewSvg(previewHtml);
 
-        // Save to backend and notify parent
-        api.updateDrawing(drawing.id, { preview: previewHtml }).catch(console.error);
+        // Keep this local to avoid dashboard mount storms writing previews.
         onPreviewGenerated?.(drawing.id, previewHtml);
       } catch (e) {
         if (!cancelled) {
@@ -207,6 +209,7 @@ export const DrawingCard: React.FC<DrawingCardProps> = ({
   }, []);
 
   const handleRenameSubmit = (e: React.FormEvent) => {
+    if (!canManage) return;
     e.preventDefault();
     if (newName.trim()) {
       onRename(drawing.id, newName);
@@ -274,6 +277,16 @@ export const DrawingCard: React.FC<DrawingCardProps> = ({
           <div className="absolute inset-0 opacity-[0.3] bg-[linear-gradient(to_right,#80808012_1px,transparent_1px),linear-gradient(to_bottom,#80808012_1px,transparent_1px)] [background-size:24px_24px]"></div>
 
           {previewSvg ? (
+            isImagePreview ? (
+              <img
+                src={previewSvg}
+                alt=""
+                className="w-full h-full object-contain p-2 sm:p-3 lg:p-4 relative z-10"
+                loading="lazy"
+                decoding="async"
+                draggable={false}
+              />
+            ) : (
             <div
               className={clsx(
                 "w-full h-full p-3 sm:p-4 lg:p-5 flex items-center justify-center [&>svg]:w-auto [&>svg]:h-auto [&>svg]:max-w-full [&>svg]:max-h-full [&>svg]:drop-shadow-sm transition-transform duration-500",
@@ -281,6 +294,7 @@ export const DrawingCard: React.FC<DrawingCardProps> = ({
               )}
               dangerouslySetInnerHTML={{ __html: previewSvg }}
             />
+            )
           ) : (
             <div className="w-16 h-16 sm:w-20 sm:h-20 lg:w-24 lg:h-24 bg-white dark:bg-neutral-900 rounded-2xl shadow-sm flex items-center justify-center text-neutral-300 dark:text-neutral-400 border border-slate-100 dark:border-neutral-700 transform group-hover:scale-110 group-hover:rotate-3 transition-all duration-500">
               <PenTool size={32} strokeWidth={1.5} className="sm:w-9 sm:h-9 lg:w-10 lg:h-10" />
@@ -313,6 +327,7 @@ export const DrawingCard: React.FC<DrawingCardProps> = ({
               className="text-sm sm:text-base font-bold text-slate-800 dark:text-neutral-100 truncate cursor-text select-none group-hover:text-neutral-900 dark:group-hover:text-white transition-colors"
               title={drawing.name}
               onDoubleClick={(e) => {
+                if (!canManage) return;
                 e.stopPropagation();
                 setIsRenaming(true);
               }}
@@ -327,15 +342,17 @@ export const DrawingCard: React.FC<DrawingCardProps> = ({
             </p>
 
             <div className="relative" onClick={e => e.stopPropagation()}>
-              <button
-                onClick={() => setShowCollectionDropdown(!showCollectionDropdown)}
-                data-testid={`collection-picker-${drawing.id}`}
-                aria-haspopup="listbox"
-                aria-expanded={showCollectionDropdown}
-                className="px-2 py-1 rounded-md bg-slate-50 dark:bg-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-800 hover:text-neutral-900 dark:hover:text-neutral-200 text-slate-500 dark:text-neutral-400 text-[10px] font-bold uppercase tracking-wide max-w-[120px] truncate transition-all cursor-pointer border border-slate-100 dark:border-neutral-700 hover:border-neutral-300 dark:hover:border-neutral-600"
-              >
-                {drawing.collectionId ? (collections.find(c => c.id === drawing.collectionId)?.name || 'Collection') : 'Unorganized'}
-              </button>
+              {canManage && (
+                <button
+                  onClick={() => setShowCollectionDropdown(!showCollectionDropdown)}
+                  data-testid={`collection-picker-${drawing.id}`}
+                  aria-haspopup="listbox"
+                  aria-expanded={showCollectionDropdown}
+                  className="px-2 py-1 rounded-md bg-slate-50 dark:bg-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-800 hover:text-neutral-900 dark:hover:text-neutral-200 text-slate-500 dark:text-neutral-400 text-[10px] font-bold uppercase tracking-wide max-w-[120px] truncate transition-all cursor-pointer border border-slate-100 dark:border-neutral-700 hover:border-neutral-300 dark:hover:border-neutral-600"
+                >
+                  {drawing.collectionId ? (collections.find(c => c.id === drawing.collectionId)?.name || 'Collection') : 'Unorganized'}
+                </button>
+              )}
 
               {showCollectionDropdown && (
                 <>
@@ -387,56 +404,60 @@ export const DrawingCard: React.FC<DrawingCardProps> = ({
               style={{ top: contextMenu.y, left: contextMenu.x }}
               onClick={(e) => e.stopPropagation()}
             >
-              <button
-                onClick={() => {
-                  setIsRenaming(true);
-                  setContextMenu(null);
-                }}
-                className="w-full px-3 py-2 text-sm text-left text-slate-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 hover:text-neutral-900 dark:hover:text-white flex items-center gap-2"
-              >
-                <PenTool size={14} /> Rename
-              </button>
-
-              <div
-                className="relative group/move"
-                onMouseEnter={() => setShowMoveSubmenu(true)}
-                onMouseLeave={() => setShowMoveSubmenu(false)}
-              >
+              {canManage && (
                 <button
-                  className="w-full px-3 py-2 text-sm text-left text-slate-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 hover:text-neutral-900 dark:hover:text-white flex items-center justify-between"
+                  onClick={() => {
+                    setIsRenaming(true);
+                    setContextMenu(null);
+                  }}
+                  className="w-full px-3 py-2 text-sm text-left text-slate-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 hover:text-neutral-900 dark:hover:text-white flex items-center gap-2"
                 >
-                  <span className="flex items-center gap-2"><FolderInput size={14} /> Move to...</span>
-                  <ArrowRight size={12} />
+                  <PenTool size={14} /> Rename
                 </button>
+              )}
 
-                {showMoveSubmenu && (
-                  <div className="absolute left-full top-0 ml-1 w-40 bg-white dark:bg-neutral-900 rounded-lg border-2 border-black dark:border-neutral-700 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] dark:shadow-[2px_2px_0px_0px_rgba(255,255,255,0.2)] py-1 max-h-64 overflow-y-auto">
-                    <button
-                      onClick={() => { onMoveToCollection(drawing.id, null); setContextMenu(null); }}
-                      className={clsx(
-                        "w-full px-3 py-1.5 text-xs text-left flex items-center justify-between hover:bg-neutral-100 dark:hover:bg-neutral-800",
-                        drawing.collectionId === null ? "text-neutral-900 dark:text-white font-medium" : "text-slate-600 dark:text-neutral-400"
-                      )}
-                    >
-                      Unorganized
-                      {drawing.collectionId === null && <Check size={10} />}
-                    </button>
-                    {collections.map(c => (
+              {canManage && (
+                <div
+                  className="relative group/move"
+                  onMouseEnter={() => setShowMoveSubmenu(true)}
+                  onMouseLeave={() => setShowMoveSubmenu(false)}
+                >
+                  <button
+                    className="w-full px-3 py-2 text-sm text-left text-slate-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 hover:text-neutral-900 dark:hover:text-white flex items-center justify-between"
+                  >
+                    <span className="flex items-center gap-2"><FolderInput size={14} /> Move to...</span>
+                    <ArrowRight size={12} />
+                  </button>
+
+                  {showMoveSubmenu && (
+                    <div className="absolute left-full top-0 ml-1 w-40 bg-white dark:bg-neutral-900 rounded-lg border-2 border-black dark:border-neutral-700 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] dark:shadow-[2px_2px_0px_0px_rgba(255,255,255,0.2)] py-1 max-h-64 overflow-y-auto">
                       <button
-                        key={c.id}
-                        onClick={() => { onMoveToCollection(drawing.id, c.id); setContextMenu(null); }}
+                        onClick={() => { onMoveToCollection(drawing.id, null); setContextMenu(null); }}
                         className={clsx(
-                          "w-full px-3 py-1.5 text-xs text-left flex items-center justify-between hover:bg-neutral-100 dark:hover:bg-neutral-800 truncate",
-                          drawing.collectionId === c.id ? "text-neutral-900 dark:text-white font-medium" : "text-slate-600 dark:text-neutral-400"
+                          "w-full px-3 py-1.5 text-xs text-left flex items-center justify-between hover:bg-neutral-100 dark:hover:bg-neutral-800",
+                          drawing.collectionId === null ? "text-neutral-900 dark:text-white font-medium" : "text-slate-600 dark:text-neutral-400"
                         )}
                       >
-                        <span className="truncate">{c.name}</span>
-                        {drawing.collectionId === c.id && <Check size={10} />}
+                        Unorganized
+                        {drawing.collectionId === null && <Check size={10} />}
                       </button>
-                    ))}
-                  </div>
-                )}
-              </div>
+                      {collections.map(c => (
+                        <button
+                          key={c.id}
+                          onClick={() => { onMoveToCollection(drawing.id, c.id); setContextMenu(null); }}
+                          className={clsx(
+                            "w-full px-3 py-1.5 text-xs text-left flex items-center justify-between hover:bg-neutral-100 dark:hover:bg-neutral-800 truncate",
+                            drawing.collectionId === c.id ? "text-neutral-900 dark:text-white font-medium" : "text-slate-600 dark:text-neutral-400"
+                          )}
+                        >
+                          <span className="truncate">{c.name}</span>
+                          {drawing.collectionId === c.id && <Check size={10} />}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="border-t border-slate-50 dark:border-slate-700 my-1"></div>
 
@@ -468,17 +489,20 @@ export const DrawingCard: React.FC<DrawingCardProps> = ({
                 </div>
               )}
 
-              <div className="border-t border-slate-50 dark:border-slate-700 my-1"></div>
-
-              <button
-                onClick={() => {
-                  onDelete(drawing.id);
-                  setContextMenu(null);
-                }}
-                className="w-full px-3 py-2 text-sm text-left text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-900/30 flex items-center gap-2"
-              >
-                <Trash2 size={14} /> Delete
-              </button>
+              {canManage && (
+                <>
+                  <div className="border-t border-slate-50 dark:border-slate-700 my-1"></div>
+                  <button
+                    onClick={() => {
+                      onDelete(drawing.id);
+                      setContextMenu(null);
+                    }}
+                    className="w-full px-3 py-2 text-sm text-left text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-900/30 flex items-center gap-2"
+                  >
+                    <Trash2 size={14} /> Delete
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </ContextMenuPortal>
